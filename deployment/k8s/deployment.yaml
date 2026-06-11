@@ -1,0 +1,218 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mlops
+  labels:
+    name: mlops
+    environment: production
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mlops-staging
+  labels:
+    name: mlops-staging
+    environment: staging
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mlops-api
+  namespace: mlops
+  labels:
+    app: mlops-api
+    component: serving
+    tier: api
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: mlops-api
+  template:
+    metadata:
+      labels:
+        app: mlops-api
+        component: serving
+        tier: api
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - mlops-api
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: mlops-api
+          image: ${DOCKER_REGISTRY}/mlops-api:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http-api
+            - containerPort: 9090
+              name: metrics
+          env:
+            - name: ENV
+              value: "production"
+            - name: MLFLOW_TRACKING_URI
+              value: "http://mlflow-service.mlflow-system:5000"
+            - name: MODEL_NAME
+              value: "ctr_xgboost"
+            - name: LOG_LEVEL
+              value: "INFO"
+            - name: REDIS_HOST
+              value: "redis-master.mlops-system"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "4Gi"
+            limits:
+              cpu: "4"
+              memory: "8Gi"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models
+            - name: config
+              mountPath: /app/config
+              readOnly: true
+      volumes:
+        - name: model-cache
+          emptyDir:
+            sizeLimit: "20Gi"
+        - name: config
+          configMap:
+            name: mlops-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mlops-api-service
+  namespace: mlops
+  labels:
+    app: mlops-api
+spec:
+  type: ClusterIP
+  ports:
+    - port: 8080
+      targetPort: 8080
+      name: http-api
+    - port: 9090
+      targetPort: 9090
+      name: metrics
+  selector:
+    app: mlops-api
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: mlops-api-hpa
+  namespace: mlops
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: mlops-api
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Pods
+      pods:
+        metric:
+          name: mlops_prediction_latency_p99
+        target:
+          type: Value
+          averageValue: "50"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mlops-config
+  namespace: mlops
+data:
+  pipeline_config.yaml: |
+    project:
+      name: mlops-pipeline
+      environment: production
+    monitoring:
+      drift:
+        methods: ["psi", "ks_test"]
+        psi_threshold: 0.2
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mlops-api-pdb
+  namespace: mlops
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: mlops-api
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mlops-sa
+  namespace: mlops
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: mlops
+  name: mlops-role
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mlops-role-binding
+  namespace: mlops
+subjects:
+  - kind: ServiceAccount
+    name: mlops-sa
+    namespace: mlops
+roleRef:
+  kind: Role
+  name: mlops-role
+  apiGroup: rbac.authorization.k8s.io

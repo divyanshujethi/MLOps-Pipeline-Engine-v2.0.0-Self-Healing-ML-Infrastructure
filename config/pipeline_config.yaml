@@ -1,0 +1,228 @@
+project:
+  name: mlops-pipeline
+  version: "2.0.0"
+  environment: ${ENV:production}
+
+sources:
+  click_logs:
+    type: s3
+    path: "s3://data-lake/click_logs/{dt=%%Y-%%m-%%d}/*.parquet"
+    schema:
+      - name: user_id
+        type: string
+        role: categorical
+      - name: ad_id
+        type: string
+        role: categorical
+      - name: campaign_id
+        type: string
+        role: categorical
+      - name: device_type
+        type: string
+        role: categorical
+      - name: os
+        type: string
+        role: categorical
+      - name: hour_of_day
+        type: int
+        role: categorical
+      - name: user_age
+        type: float
+        role: numerical
+      - name: session_duration_sec
+        type: float
+        role: numerical
+      - name: pages_viewed
+        type: int
+        role: numerical
+      - name: ad_bid_price
+        type: float
+        role: numerical
+      - name: click
+        type: int
+        role: label
+
+orchestrator:
+  scheduler: dagster
+  storage: "postgresql://mlops:mlops@postgres:5432/mlops_metadata"
+  max_concurrent_runs: 3
+  retry_max: 2
+  retry_delay_seconds: 300
+  run_tags:
+    - environment
+    - model_name
+    - triggered_by
+  alert_on_failure: true
+
+pipelines:
+  data:
+    schedule: "0 */6 * * *"
+    batch_window_hours: 6
+    validation:
+      min_records: 5000
+      max_null_rate: 0.3
+      max_duplicate_rate: 0.1
+      schema_strict: true
+
+  feature:
+    schedule: "15 */6 * * *"
+    feature_groups:
+      - user_features:
+          window: [7d, 30d]
+          aggregations: [count, sum, mean, std]
+      - ad_features:
+          window: [1d, 7d]
+          aggregations: [count, sum, mean]
+      - context_features:
+          window: [1h]
+          aggregations: [count]
+
+  training:
+    schedule: "0 4 * * 1"
+    trigger:
+      type: conditional
+      conditions:
+        - metric: auc
+          operator: lt
+          threshold: 0.75
+          window: 24h
+        - metric: data_volume
+          operator: gt
+          threshold: 1000000
+          window: 7d
+        - metric: psi_drift
+          operator: gt
+          threshold: 0.2
+          window: 24h
+    hyperparameter_opt:
+      enabled: true
+      max_trials: 50
+      early_stop_rounds: 10
+    distributed:
+      enabled: true
+      backend: ray
+      num_workers: 4
+
+  evaluation:
+    schedule: "30 */6 * * *"
+    metrics:
+      - auc
+      - logloss
+      - precision
+      - recall
+      - f1
+      - calibration_error
+    champion_challenger:
+      enabled: true
+      min_improvement: 0.01
+      evaluation_window: 7d
+
+  deployment:
+    strategy: canary
+    canary:
+      traffic_percent: 5
+      observation_window_minutes: 30
+      success_criteria:
+        - metric: error_rate
+          operator: lt
+          threshold: 0.01
+        - metric: latency_p99
+          operator: lt
+          threshold: 50
+        - metric: auc
+          operator: gte
+          threshold: 0.75
+    rollback:
+      automatic: true
+      max_rollback_versions: 3
+      criteria:
+        - metric: error_rate
+          operator: gt
+          threshold: 0.05
+        - metric: latency_p99
+          operator: gt
+          threshold: 100
+
+model_registry:
+  backend: mlflow
+  tracking_uri: "http://mlflow:5000"
+  artifact_store: "s3://mlflow-artifacts/"
+  staging_rules:
+    min_auc: 0.72
+    min_records_evaluated: 100000
+    bias_fairness_check: true
+  production_rules:
+    min_auc: 0.75
+    champion_challenger_wins: 3
+    shadow_deployment_hours: 48
+  max_versions_stored: 10
+
+monitoring:
+  drift:
+    enabled: true
+    methods: [psi, ks_test, wasserstein]
+    psi_threshold: 0.2
+    ks_p_value_threshold: 0.05
+    window_size: 100000
+    check_frequency_minutes: 15
+
+  performance:
+    enabled: true
+    metrics_window: 6h
+    sliding_window: true
+    alert_channels: [slack, pagerduty, email]
+    thresholds:
+      auc_min: 0.72
+      logloss_max: 0.40
+      error_rate_max: 0.02
+      latency_p99_max_ms: 100
+
+  logging:
+    backend: elasticsearch
+    index_prefix: mlops-
+    retention_days: 90
+    prediction_sampling_rate: 1.0
+
+  dashboard:
+    enabled: true
+    refresh_seconds: 30
+    panels:
+      - pipeline_runs
+      - model_performance
+      - drift_summary
+      - deployment_status
+      - data_quality
+
+data_quality:
+  checks:
+    - type: schema_compliance
+      severity: error
+    - type: null_check
+      severity: warn
+      threshold: 0.05
+    - type: duplicate_check
+      severity: warn
+      threshold: 0.1
+    - type: distribution_shift
+      severity: warn
+      threshold_psi: 0.1
+    - type: value_range
+      severity: error
+    - type: unique_constraint
+      severity: error
+      columns: [user_id, ad_id, timestamp]
+
+alerts:
+  slack:
+    webhook_url: ${SLACK_WEBHOOK_URL}
+    channel: "#mlops-alerts"
+  pagerduty:
+    integration_key: ${PAGERDUTY_KEY}
+    severity_map:
+      error: critical
+      warn: warning
+      info: info
+  email:
+    recipients:
+      - ml-team@example.com
+    smtp_host: smtp.example.com

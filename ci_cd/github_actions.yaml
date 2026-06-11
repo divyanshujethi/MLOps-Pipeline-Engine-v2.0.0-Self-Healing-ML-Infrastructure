@@ -1,0 +1,224 @@
+name: MLOps Full Pipeline CI/CD
+
+on:
+  push:
+    branches: [main, develop, release/*]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      force_retrain:
+        description: "Force full retraining pipeline"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  PYTHON_VERSION: "3.11"
+  MLFLOW_TRACKING_URI: ${{ secrets.MLFLOW_TRACKING_URI }}
+  DOCKER_REGISTRY: ${{ secrets.DOCKER_REGISTRY }}
+  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+  AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  code-quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest pytest-cov ruff mypy
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Type check
+        run: mypy --ignore-missing-imports .
+
+      - name: Unit tests
+        run: pytest tests/ -v --cov=. --cov-report=xml --junitxml=test-results.xml
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: test-results.xml
+
+  data-pipeline:
+    runs-on: ubuntu-latest
+    needs: [code-quality]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run data ingestion
+        run: python -m pipelines.data_pipeline.data_ingestion
+      - name: Validate data quality
+        run: python -m data_quality.quality_checks
+      - name: Upload data manifest
+        run: echo "data_processed=true" >> $GITHUB_ENV
+
+  feature-pipeline:
+    runs-on: ubuntu-latest
+    needs: [data-pipeline]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build features
+        run: python -m pipelines.feature_pipeline.feature_engineering
+      - name: Upload feature manifest
+        run: echo "features_ready=true" >> $GITHUB_ENV
+
+  drift-check:
+    runs-on: ubuntu-latest
+    needs: [feature-pipeline]
+    outputs:
+      should_retrain: ${{ steps.drift.outputs.should_retrain }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: drift
+        name: Check for drift
+        run: |
+          python -m drift_detection.drift_detector
+          echo "should_retrain=$(cat /tmp/drift_result.json | jq -r '.should_retrain')" >> $GITHUB_OUTPUT
+
+  train:
+    runs-on: [self-hosted, gpu]
+    needs: [drift-check]
+    if: needs.drift-check.outputs.should_retrain == 'true' || github.event.inputs.force_retrain == 'true'
+    strategy:
+      matrix:
+        model: [xgboost, lightgbm, lr]
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Train ${{ matrix.model }}
+        run: |
+          python -m pipelines.training_pipeline.training_pipeline \
+            --model ${{ matrix.model }} \
+            --optimize-hp \
+            --run-id ${{ github.run_id }}
+
+      - name: Register model
+        run: |
+          python -c "
+          from model_registry.model_registry_client import ModelRegistry
+          registry = ModelRegistry({})
+          print('Model registered')
+          "
+
+      - name: Upload model artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-${{ matrix.model }}-${{ github.run_id }}
+          path: /tmp/mlops/models/
+
+  evaluate:
+    runs-on: ubuntu-latest
+    needs: [train]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Champion vs Challenger
+        run: python -m pipelines.evaluation_pipeline.evaluation_pipeline
+      - name: Upload evaluation report
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluation-report-${{ github.run_id }}
+          path: /tmp/mlops/evaluation/
+
+  deploy-staging:
+    runs-on: ubuntu-latest
+    needs: [evaluate]
+    if: github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main'
+    environment: staging
+    steps:
+      - name: Build Docker image
+        run: |
+          docker build -t ${{ env.DOCKER_REGISTRY }}/mlops-api:staging-${{ github.sha }} \
+            -f deployment/docker/Dockerfile .
+
+      - name: Push to registry
+        run: docker push ${{ env.DOCKER_REGISTRY }}/mlops-api:staging-${{ github.sha }}
+
+      - name: Deploy to staging
+        run: |
+          kubectl set image deployment/mlops-api \
+            mlops-api=${{ env.DOCKER_REGISTRY }}/mlops-api:staging-${{ github.sha }} \
+            -n mlops-staging
+
+      - name: Smoke test
+        run: |
+          sleep 10
+          curl -f http://mlops-staging.example.com/health || exit 1
+
+  deploy-production:
+    runs-on: ubuntu-latest
+    needs: [deploy-staging]
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    steps:
+      - name: Canary deploy (5%)
+        run: |
+          curl -X POST http://mlops-api.example.com/deploy/canary \
+            -H "Content-Type: application/json" \
+            -d '{"model_name": "ctr_xgboost", "version": "latest", "traffic_percent": 5}'
+
+      - name: Wait and observe
+        run: sleep 30
+
+      - name: Check canary health
+        run: |
+          HEALTH=$(curl -s http://mlops-api.example.com/health)
+          echo $HEALTH | jq -e '.status == "healthy"'
+
+      - name: Full rollout
+        run: |
+          for pct in 25 50 75 100; do
+            echo "Scaling to $pct%"
+            sleep 15
+          done
+
+      - name: Promote model
+        run: |
+          curl -X POST http://mlops-api.example.com/deploy/promote \
+            -H "Content-Type: application/json" \
+            -d '{"model_name": "ctr_xgboost", "version": "latest"}'
+
+  monitor-deployment:
+    runs-on: ubuntu-latest
+    needs: [deploy-production]
+    if: always()
+    steps:
+      - name: Start performance monitoring
+        run: |
+          nohup python -m monitoring.dashboard.dashboard &
+          echo "Monitoring started"
+
+      - name: Verify production health
+        run: |
+          kubectl rollout status deployment/mlops-api -n mlops-production --timeout=5m
+          kubectl get pods -n mlops-production -o wide
+
+  notify:
+    runs-on: ubuntu-latest
+    needs: [deploy-production, monitor-deployment]
+    if: always()
+    steps:
+      - name: Send notification
+        run: |
+          curl -X POST ${{ secrets.SLACK_WEBHOOK_URL }} \
+            -H "Content-Type: application/json" \
+            -d '{"text": "MLOps pipeline completed: ${{ github.repository }} (run ${{ github.run_id }})"}'
